@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <title>Interlaced Motion Trace + Sound (Lite Holistic Local)</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic/holistic.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/addons/p5.sound.min.js"></script>
+    <style>
+      body { margin: 0; overflow: hidden; background:#fff; }
+      canvas { display:block; }
+      #ui {
+        position: fixed; left: 12px; top: 12px;
+        font: 12px/1.4 monospace; color:#111;
+        background: rgba(255,255,255,0.8);
+        padding: 6px 8px; border-radius: 6px;
+        box-shadow: 0 2px 10px rgba(0,0,0,0.05);
+      }
+      #btnAudio {
+        margin-top:6px; padding:6px 10px; border-radius:6px; border:1px solid #ccc;
+        background:#f7f7f7; cursor:pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="ui">
+      <div><b>Interlaced Motion Trace + Sound (Local)</b></div>
+      <div>ESC: 정지 / C: 초기화 / 마우스 클릭: 사운드 활성화</div>
+      <button id="btnAudio">🔊 Enable Sound</button>
+      <div id="status">booting…</div>
+    </div>
+    <video id="input_video" style="display:none;" autoplay playsinline></video>
+    <script>
+      let videoElement = document.getElementById('input_video');
+      let holistic;
+      let poseLandmarks = null;
+      let prevPositions = {};
+      let lines = [];
+      const speedThreshold = 0.3;
+      const lifeFrames = 60;
+      let paused = false;
+      let audioEnabled = false;
+
+      let windNoise, windFilter, bassOsc, bassEnv;
+      let clickLeft, clickRight, clickEnvL, clickEnvR;
+      let lastWristSpeed = {left: 0, right: 0};
+
+      // Initialize camera manually
+      async function initCamera() {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          videoElement.srcObject = stream;
+          videoElement.play();
+          updateStatus('camera started');
+        } catch (e) {
+          updateStatus('❌ camera error: ' + e.message);
+        }
+      }
+
+      function setup() {
+        createCanvas(windowWidth, windowHeight);
+        background(255);
+        initCamera();
+        initHolistic();
+
+        const btn = document.getElementById('btnAudio');
+        btn.addEventListener('click', enableAudio);
+        document.body.addEventListener('click', () => { if (!audioEnabled) enableAudio(); });
+      }
+
+      function initHolistic() {
+        holistic = new Holistic({locateFile: (file) => {
+          return `https://cdn.jsdelivr.net/npm/@mediapipe/holistic/${file}`;
+        }});
+        holistic.setOptions({
+          modelComplexity: 1,
+          smoothLandmarks: true,
+          minDetectionConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+        holistic.onResults(onResults);
+        startProcessing();
+      }
+
+      async function startProcessing() {
+        const processFrame = async () => {
+          if (!paused && videoElement.readyState >= 2) {
+            await holistic.send({image: videoElement});
+          }
+          requestAnimationFrame(processFrame);
+        };
+        processFrame();
+      }
+
+      function onResults(results) {
+        poseLandmarks = results.poseLandmarks || null;
+      }
+
+      function enableAudio(){
+        if (audioEnabled) return;
+        userStartAudio().then(() => {
+          windNoise = new p5.Noise('white');
+          windFilter = new p5.BandPass();
+          windNoise.disconnect();
+          windNoise.connect(windFilter);
+          windFilter.freq(600);
+          windFilter.res(3);
+          windNoise.amp(0.0);
+          windNoise.start();
+
+          bassOsc = new p5.Oscillator('sine');
+          bassEnv = new p5.Envelope(0.01, 0.2, 0.15, 0.05);
+          bassOsc.start();
+          bassOsc.amp(0.0);
+
+          clickLeft = new p5.Oscillator('triangle');
+          clickRight = new p5.Oscillator('triangle');
+          clickEnvL = new p5.Envelope(0.001, 0.2, 0.05, 0.0);
+          clickEnvR = new p5.Envelope(0.001, 0.2, 0.05, 0.0);
+          clickLeft.start(); clickRight.start();
+          clickLeft.amp(0.0); clickRight.amp(0.0);
+
+          audioEnabled = true;
+          updateStatus('audio enabled');
+          document.getElementById('btnAudio').style.display = 'none';
+        });
+      }
+
+      function draw() {
+        fill(255, 15);
+        rect(0, 0, width, height);
+
+        if (!poseLandmarks) return;
+        const upperIDs = [0,11,12,13,14,15,16];
+        const lowerIDs = [23,24,25,26,27,28,31,32];
+        let torsoIDs = [11,12,23,24];
+        let torsoAvg = centerOf(torsoIDs);
+        driveSoundWithTorso(torsoAvg);
+
+        for (let i = 0; i < poseLandmarks.length; i++) {
+          const p = poseLandmarks[i];
+          if (p.visibility < 0.5) continue;
+          const x = p.x * width;
+          const y = p.y * height;
+          const prev = prevPositions[i];
+          if (prev) {
+            const dx = x - prev.x;
+            const dy = y - prev.y;
+            const speed = Math.sqrt(dx*dx + dy*dy);
+            if (speed > speedThreshold) {
+              let r=180,g=180,b=200;
+              if (upperIDs.includes(i)) { r=60; g=120; b=255; }
+              else if (lowerIDs.includes(i)) { r=245; g=120; b=60; }
+              const redShift = map(speed, speedThreshold, 20, 0, 120, true);
+              r = constrain(r + redShift, 0, 255);
+              g = constrain(g - redShift*0.3, 0, 255);
+              const w = map(speed, speedThreshold, 20, 1, 6, true);
+              const a = map(speed, speedThreshold, 20, 90, 220, true);
+              lines.push({x1: prev.x, y1: prev.y, x2: x, y2: y, r, g, b, a, w, life: lifeFrames});
+              if (audioEnabled) {
+                if (i === 15) triggerWrist('left', speed);
+                if (i === 16) triggerWrist('right', speed);
+              }
+            }
+          }
+          prevPositions[i] = {x, y};
+        }
+
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const L = lines[i];
+          stroke(L.r, L.g, L.b, L.a);
+          strokeWeight(L.w);
+          line(L.x1, L.y1, L.x2, L.y2);
+          L.a *= 0.92;
+          L.life--;
+          if (L.life < 0) lines.splice(i, 1);
+        }
+      }
+
+      function centerOf(ids){
+        let sx=0, sy=0, c=0;
+        if (!poseLandmarks) return {x: null, y: null, speed: 0};
+        for (const id of ids){
+          const p = poseLandmarks[id];
+          if (!p || p.visibility < 0.5) continue;
+          sx += p.x * width;
+          sy += p.y * height;
+          c++;
+        }
+        if (c === 0) return {x: null, y: null, speed: 0};
+        const x = sx / c, y = sy / c;
+        const key = 'torso';
+        const prev = prevPositions[key];
+        let speed = 0;
+        if (prev) {
+          const dx = x - prev.x;
+          const dy = y - prev.y;
+          speed = Math.sqrt(dx*dx + dy*dy);
+        }
+        prevPositions[key] = {x,y};
+        return {x,y,speed};
+      }
+
+      function driveSoundWithTorso(torso){
+        if (!audioEnabled || torso.x === null) return;
+        const windAmp = constrain(map(torso.speed, 0, 15, 0.0, 0.25), 0, 0.3);
+        const windFreq = constrain(map(torso.speed, 0, 15, 400, 1800), 200, 3000);
+        windFilter.freq(windFreq);
+        windNoise.amp(windAmp, 0.1);
+        const bassFreq = constrain(map(torso.speed, 0, 15, 70, 180), 50, 220);
+        bassOsc.freq(bassFreq);
+        bassOsc.amp(0.0);
+        bassEnv.triggerAttack(bassOsc);
+      }
+
+      function triggerWrist(side, speed){
+        const prevSp = lastWristSpeed[side];
+        const thresh = 3.0;
+        if (prevSp <= thresh && speed > thresh){
+          const osc = (side === 'left') ? clickLeft : clickRight;
+          const env = (side === 'left') ? clickEnvL : clickEnvR;
+          const base = (side === 'left') ? 450 : 520;
+          const f = constrain(map(speed, thresh, 20, base, base+400), 300, 1200);
+          osc.freq(f);
+          env.triggerAttackRelease(osc, 0.07);
+        }
+        lastWristSpeed[side] = speed;
+      }
+
+      function updateStatus(msg){
+        const el = document.getElementById('status');
+        if (el) el.textContent = msg;
+      }
+
+      function windowResized() {
+        resizeCanvas(windowWidth, windowHeight);
+        background(255);
+      }
+
+      function keyPressed() {
+        if (keyCode === ESCAPE) {
+          paused = true;
+          noLoop();
+          background(255);
+          textSize(32);
+          fill(0);
+          textAlign(CENTER, CENTER);
+          text('Trace paused (press refresh to restart)', width / 2, height / 2);
+        }
+        if (key === 'c' || key === 'C') {
+          background(255);
+          lines = [];
+        }
+      }
+    </script>
+  </body>
+</html>
